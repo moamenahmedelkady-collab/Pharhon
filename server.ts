@@ -50,58 +50,14 @@ AdminSchema.pre<IAdmin>("save", async function() {
 
 const Admin = (mongoose.models.Admin as mongoose.Model<IAdmin>) || mongoose.model<IAdmin>("Admin", AdminSchema);
 
-// User Schema & Model (Regular Users)
-interface IUser extends mongoose.Document {
-  phone: string;
-  password: string;
-  name: string;
-  role: string;
-  isVerified: boolean;
-  verificationCode?: string;
-}
-
-const UserSchema = new mongoose.Schema({
-  phone: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
-  name: { type: String, required: true },
-  role: { type: String, default: "user" },
-  isVerified: { type: Boolean, default: false },
-  verificationCode: { type: String }
-}, { timestamps: true });
-
-UserSchema.pre<IUser>("save", async function() {
-  if (this.isModified("password")) {
-    this.password = await bcrypt.hash(this.password, 10);
-  }
-});
-
-const User = (mongoose.models.User as mongoose.Model<IUser>) || mongoose.model<IUser>("User", UserSchema);
-
-// Auth Middleware (General)
+// Auth Middleware
 const authMiddleware = (req: any, res: any, next: any) => {
   const token = req.headers.authorization?.split(" ")[1];
   if (!token) return res.status(401).json({ error: "غير مصرح لك بالدخول" });
 
   try {
-    const decoded: any = jwt.verify(token, JWT_SECRET);
-    req.user = decoded;
-    next();
-  } catch (err) {
-    res.status(401).json({ error: "جلسة منتهية أو غير صالحة" });
-  }
-};
-
-// Strict Admin Middleware
-const adminOnly = (req: any, res: any, next: any) => {
-  const token = req.headers.authorization?.split(" ")[1];
-  if (!token) return res.status(401).json({ error: "غير مصرح لك بالدخول" });
-
-  try {
-    const decoded: any = jwt.verify(token, JWT_SECRET);
-    if (decoded.role !== "admin") {
-      return res.status(403).json({ error: "هذه الصلاحية للمسؤولين فقط" });
-    }
-    req.user = decoded;
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.admin = decoded;
     next();
   } catch (err) {
     res.status(401).json({ error: "جلسة منتهية أو غير صالحة" });
@@ -160,15 +116,15 @@ async function startServer() {
       const isMatch = await bcrypt.compare(password, admin.password);
       if (!isMatch) return res.status(401).json({ error: "اسم المستخدم أو كلمة المرور خاطئة" });
 
-      const token = jwt.sign({ id: admin._id, username: admin.username, role: "admin" }, JWT_SECRET, { expiresIn: "12h" });
-      res.json({ token, admin: { username: admin.username, name: admin.name, role: "admin" } });
+      const token = jwt.sign({ id: admin._id, username: admin.username }, JWT_SECRET, { expiresIn: "24h" });
+      res.json({ token, admin: { username: admin.username, name: admin.name } });
     } catch (err) {
       res.status(500).json({ error: "حدث خطأ في الخادم" });
     }
   });
 
   // Change Password
-  app.post("/api/admin/change-password", adminOnly, async (req: any, res) => {
+  app.post("/api/admin/change-password", authMiddleware, async (req: any, res) => {
     const { oldPassword, newPassword } = req.body;
     try {
       const admin = await Admin.findById(req.admin.id);
@@ -186,7 +142,7 @@ async function startServer() {
   });
 
   // Add New Admin
-  app.post("/api/admin/add", adminOnly, async (req, res) => {
+  app.post("/api/admin/add", authMiddleware, async (req, res) => {
     const { username, password, name } = req.body;
     try {
       const existing = await Admin.findOne({ username });
@@ -201,7 +157,7 @@ async function startServer() {
   });
 
   // Get All Admins
-  app.get("/api/admin/list", adminOnly, async (req, res) => {
+  app.get("/api/admin/list", authMiddleware, async (req, res) => {
     try {
       const admins = await Admin.find({}, { password: 0 }); // Exclude passwords
       res.json(admins);
@@ -211,7 +167,7 @@ async function startServer() {
   });
 
   // Delete Admin
-  app.delete("/api/admin/:username", adminOnly, async (req, res) => {
+  app.delete("/api/admin/:username", authMiddleware, async (req, res) => {
     try {
       const deleted = await Admin.findOneAndDelete({ username: req.params.username });
       if (!deleted) return res.status(404).json({ error: "المسؤول غير موجود" });
@@ -237,84 +193,10 @@ async function startServer() {
     }
   });
 
-  // --- Regular User Auth Routes (MongoDB) ---
-
-  app.post("/api/auth/register", async (req, res) => {
-    const { name, phone, password } = req.body;
-    try {
-      const existing = await User.findOne({ phone });
-      if (existing) return res.status(400).json({ error: "رقم الهاتف مسجل بالفعل" });
-
-      const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
-      const newUser = new User({ 
-        name, 
-        phone, 
-        password, 
-        role: "user", 
-        isVerified: false, 
-        verificationCode 
-      });
-      await newUser.save();
-
-      console.log(`\n--- VERIFICATION CODE FOR ${phone} ---`);
-      console.log(`CODE: ${verificationCode}`);
-      console.log(`------------------------------------\n`);
-
-      res.json({ message: "تم التسجيل بنجاح، يرجى تفعيل الحساب", phone });
-    } catch (err) {
-      res.status(500).json({ error: "حدث خطأ أثناء التسجيل" });
-    }
-  });
-
-  app.post("/api/auth/verify", async (req, res) => {
-    const { phone, code } = req.body;
-    try {
-      const user = await User.findOne({ phone });
-      if (!user) return res.status(404).json({ error: "المستخدم غير موجود" });
-
-      if (user.verificationCode !== code) {
-        return res.status(400).json({ error: "كود التحقق غير صحيح" });
-      }
-
-      user.isVerified = true;
-      user.verificationCode = undefined;
-      await user.save();
-
-      const token = jwt.sign({ id: user._id, phone: user.phone, role: "user" }, JWT_SECRET, { expiresIn: "30d" });
-      res.json({ 
-        message: "تم تفعيل الحساب بنجاح", 
-        token, 
-        user: { id: user._id, name: user.name, phone: user.phone, role: user.role } 
-      });
-    } catch (err) {
-      res.status(500).json({ error: "حدث خطأ أثناء التفعيل" });
-    }
-  });
-
-  app.post("/api/auth/login", async (req, res) => {
-    const { identifier, password } = req.body;
-    try {
-      const user = await User.findOne({ phone: identifier });
-      if (!user) return res.status(401).json({ error: "بيانات الدخول غير صحيحة" });
-
-      const isMatch = await bcrypt.compare(password, user.password);
-      if (!isMatch) return res.status(401).json({ error: "بيانات الدخول غير صحيحة" });
-
-      if (!user.isVerified) {
-        return res.status(403).json({ error: "الحساب غير مفعل. يرجى إكمال عملية التحقق", needsVerification: true, phone: user.phone });
-      }
-
-      const token = jwt.sign({ id: user._id, phone: user.phone, role: "user" }, JWT_SECRET, { expiresIn: "30d" });
-      res.json({ token, user: { id: user._id, name: user.name, phone: user.phone, role: user.role } });
-    } catch (err) {
-      res.status(500).json({ error: "حدث خطأ في الخادم" });
-    }
-  });
-
   // API Routes
   app.use("/uploads", express.static(UPLOADS_DIR));
 
-  app.post("/api/upload", adminOnly, upload.array("images", 10), (req, res) => {
+  app.post("/api/upload", upload.array("images", 10), (req, res) => {
     const files = req.files as Express.Multer.File[];
     const urls = files.map(file => `/uploads/${file.filename}`);
     res.json({ urls });
@@ -341,7 +223,7 @@ async function startServer() {
     res.json(db.products);
   });
 
-  app.post("/api/products", adminOnly, async (req, res) => {
+  app.post("/api/products", async (req, res) => {
     const db = await getDB();
     const newProduct = { 
       ...req.body, 
@@ -354,7 +236,7 @@ async function startServer() {
     res.json(newProduct);
   });
 
-  app.put("/api/products/:id", adminOnly, async (req, res) => {
+  app.put("/api/products/:id", async (req, res) => {
     const db = await getDB();
     const index = db.products.findIndex((p: any) => p.id === req.params.id);
     if (index !== -1) {
@@ -366,7 +248,7 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/products/:id", adminOnly, async (req, res) => {
+  app.delete("/api/products/:id", async (req, res) => {
     const db = await getDB();
     db.products = db.products.filter((p: any) => p.id !== req.params.id);
     // Re-index display IDs
@@ -378,7 +260,7 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post("/api/batch-update-prices", adminOnly, async (req, res) => {
+  app.post("/api/batch-update-prices", async (req, res) => {
     const { amount, categories } = req.body;
     const db = await getDB();
     db.products = db.products.map((p: any) => {
@@ -395,7 +277,7 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get("/api/orders", adminOnly, async (req, res) => {
+  app.get("/api/orders", async (req, res) => {
     const db = await getDB();
     res.json(db.orders);
   });
@@ -424,7 +306,7 @@ async function startServer() {
     res.json(newOrder);
   });
 
-  app.put("/api/orders/:id", adminOnly, async (req, res) => {
+  app.put("/api/orders/:id", async (req, res) => {
     const db = await getDB();
     const index = db.orders.findIndex((o: any) => o.id === req.params.id);
     if (index !== -1) {
@@ -460,6 +342,32 @@ async function startServer() {
       res.json(db.orders[index]);
     } else {
       res.status(404).json({ error: "Order not found" });
+    }
+  });
+
+  app.post("/api/auth/register", async (req, res) => {
+    const db = await getDB();
+    const { name, phone, password } = req.body;
+    if (db.users.find((u: any) => u.phone === phone)) {
+      return res.status(400).json({ error: "User already exists" });
+    }
+    const newUser = { id: Date.now().toString(), name, phone, password, role: "user" };
+    db.users.push(newUser);
+    await saveDB(db);
+    res.json(newUser);
+  });
+
+  app.post("/api/auth/login", async (req, res) => {
+    const db = await getDB();
+    const { identifier, password } = req.body;
+    console.log(`Login attempt: ${identifier}`);
+    const user = db.users.find((u: any) => (u.phone === identifier || u.name === identifier) && u.password === password);
+    if (user) {
+      console.log(`Login success: ${user.name} (${user.role})`);
+      res.json(user);
+    } else {
+      console.log(`Login failed for: ${identifier}`);
+      res.status(401).json({ error: "خطأ في بيانات الدخول" });
     }
   });
 
